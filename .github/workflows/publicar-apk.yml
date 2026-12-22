@@ -1,0 +1,76 @@
+name: Publicar APK
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_url:
+        description: Link público do APK do Expo
+        required: true
+        type: string
+      version:
+        description: Código da versão Android
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 do APK
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARTIFACT_URL: ${{ inputs.artifact_url }}
+      VERSION: ${{ inputs.version }}
+      APK_SHA: ${{ inputs.sha256 }}
+    steps:
+      - name: Baixar e validar APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+$ ]]
+          [[ "$APK_SHA" =~ ^[0-9a-fA-F]{64}$ ]]
+          [[ "$ARTIFACT_URL" =~ ^https://expo\.dev/artifacts/eas/[A-Za-z0-9_-]+\.apk$ ]]
+          apk="MultiIdiomas-v$VERSION.apk"
+          curl --fail --location --retry 3 --max-time 600 --silent --show-error "$ARTIFACT_URL" --output "$apk"
+          printf '%s  %s\n' "${APK_SHA,,}" "$apk" | sha256sum -c -
+      - name: Publicar release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="version$VERSION"
+          apk="MultiIdiomas-v$VERSION.apk"
+          expected_size=$(stat -c %s "$apk")
+          api="repos/$GITHUB_REPOSITORY"
+          release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$tag" 'map(.[]) | map(select(.tag_name == $tag)) | first // empty')
+          if [[ -z "$release" ]]; then
+            release=$(gh api --method POST "$api/releases" -f tag_name="$tag" -f name="Multi Idiomas - versão $VERSION" -F draft=true -F prerelease=false)
+          fi
+          release_id=$(jq -r .id <<< "$release")
+          draft=$(jq -r .draft <<< "$release")
+          asset=$(jq -c --arg name "$apk" '.assets[] | select(.name == $name)' <<< "$release")
+          if [[ -n "$asset" ]]; then
+            if [[ $(jq -r .state <<< "$asset") == starter && "$draft" == true ]]; then
+              gh api --method DELETE "$api/releases/assets/$(jq -r .id <<< "$asset")"
+              asset=""
+            fi
+          fi
+          if [[ -z "$asset" ]]; then
+            upload_url=$(jq -r '.upload_url | split("{")[0]' <<< "$release")
+            asset=$(curl --fail --silent --show-error --max-time 900 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Content-Type: application/vnd.android.package-archive" \
+              --data-binary "@$apk" "$upload_url?name=$apk")
+          fi
+          [[ $(jq -r .state <<< "$asset") == uploaded ]]
+          [[ $(jq -r .size <<< "$asset") == "$expected_size" ]]
+          [[ $(jq -r .digest <<< "$asset") == "sha256:${APK_SHA,,}" ]]
+          if [[ "$draft" == true ]]; then
+            gh api --method PATCH "$api/releases/$release_id" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
+          fi
+          jq -r .browser_download_url <<< "$asset"
